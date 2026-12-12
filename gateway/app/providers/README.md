@@ -26,6 +26,36 @@ class LLMProvider(ABC):
 * `Message(role: str, content: str)`
 * `LLMResponse(content: str, model: str, tokens_in: int, tokens_out: int, provider: str)`
 
+```mermaid
+classDiagram
+    class LLMProvider {
+        <<abstract>>
+        +name: str
+        +complete(messages, model) LLMResponse
+        +stream(messages, model) AsyncIterator~str~
+        +close()
+    }
+    class OllamaProvider {
+        +name = ollama
+    }
+    class AnthropicProvider {
+        +name = anthropic
+    }
+    class OpenAIProvider {
+        +name = openai
+    }
+    class ProviderError {
+        +reason: str
+    }
+    LLMProvider <|-- OllamaProvider
+    LLMProvider <|-- AnthropicProvider
+    LLMProvider <|-- OpenAIProvider
+    LLMProvider ..> LLMResponse : returns
+    LLMProvider ..> ProviderError : raises
+```
+
+> `stream()` is declared on the interface but every provider currently raises `NotImplementedError`; streaming is Phase 5.
+
 ---
 
 ## 2. Provider Error Taxonomy (`ProviderError`)
@@ -67,4 +97,4 @@ To add a new backend (e.g. Google Vertex, Mistral, Groq):
 2. Implement async `complete()` converting `list[Message]` to the provider's REST format via `httpx`.
 3. Wrap exceptions in `ProviderError` with standard reason codes.
 4. Return standardized `LLMResponse`.
-5. Register the provider in `app/main.py` lifespan and `app/config.py`.
+5. Add its settings to `app/config.py`, register it in the `app/main.py` lifespan, and add it to the chains, `default_models` and `model_owner` maps in `_build_router()`.

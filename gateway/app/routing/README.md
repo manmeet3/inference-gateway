@@ -6,35 +6,22 @@ The routing subsystem inspects incoming requests, determines optimal provider an
 
 ## Routing Decision Flow
 
-```
-                         [ POST /v1/chat Request ]
-                                     │
-                                     ▼
-                        [ Model Requested in Body? ]
-                                     │
-                    ┌────────────────┴────────────────┐
-                    │ (Yes)                           │ (No)
-                    ▼                                 ▼
-        [ Map Model to Owner ]            [ ComplexityClassifier ]
-        - gpt-4o -> openai                - Char count >= 400?
-        - claude-sonnet-5 -> anthropic    - Contains reasoning keywords?
-        - others -> ollama                            │
-                    │                                 ▼
-                    │                     [ CostStrategy Chains ]
-                    │                     - simple -> [ollama, anthropic, openai]
-                    │                     - complex -> [anthropic, openai, ollama]
-                    │                                 │
-                    └────────────────┬────────────────┘
-                                     │
-                                     ▼
-                    [ Filter Registered Providers ]
-                    (Exclude unkeyed cloud providers)
-                                     │
-                                     ▼
-                     [ FallbackChain Execution ]
-                     - Try candidate (provider, model)
-                     - On ProviderError -> try next candidate
-                     - All fail -> AllProvidersFailedError (503)
+```mermaid
+flowchart TD
+    Req["POST /v1/chat"] --> Q{"model in<br/>request body?"}
+    Q -->|yes| Owner["Map model to owner<br/>gpt-4o → openai<br/>claude-sonnet-5 → anthropic<br/>anything else → ollama"]
+    Owner --> Order["Owner first, then fallback order<br/>ollama → anthropic → openai"]
+    Q -->|no| Clf{"ComplexityClassifier<br/>≥ 400 chars or<br/>reasoning keyword?"}
+    Clf -->|no| Simple["simple chain<br/>ollama → anthropic → openai"]
+    Clf -->|yes| Complex["complex chain<br/>anthropic → openai → ollama"]
+    Order --> Filter
+    Simple --> Filter
+    Complex --> Filter["Filter to registered providers<br/>cloud providers absent without an API key"]
+    Filter --> Try["FallbackChain: try next candidate"]
+    Try -->|success| Done(["LLMResponse + providers_attempted + fallback_reason"])
+    Try -->|ProviderError| More{"candidates<br/>left?"}
+    More -->|yes| Try
+    More -->|no| Fail[["AllProvidersFailedError → HTTP 503"]]
 ```
 
 ---

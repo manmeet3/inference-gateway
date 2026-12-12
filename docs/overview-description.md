@@ -44,8 +44,8 @@ This system is built infrastructure-first: cost-aware, highly available, debugga
 ### Phase 3 — Caching `[COMPLETED & VERIFIED]`
 13. **Exact Cache**: Hash `(model + prompt)` in Redis with configurable TTL.
 14. **Semantic Cache**: Compute local vector embeddings using `all-MiniLM-L6-v2`, perform cosine similarity search against cached embeddings, and return hit if similarity >= `0.92` (configurable).
-15. **Cache Metrics & Orchestration**: Cache manager checking exact cache first, then semantic cache; record cache hit status and latency savings in logs and metrics.
-16. **Admin Invalidation**: Invalidation routes to purge cache keys by pattern, user, or model.
+15. **Cache Orchestration**: Cache manager checking exact cache first, then semantic cache; records `cache_hit`, `cache_type` and `similarity` in the request log. (Cache metrics arrive with Prometheus in Phase 6.)
+16. ~~**Admin Invalidation**: Invalidation routes to purge cache keys by pattern, user, or model.~~ Deferred: not built yet. Entries expire by TTL; clear `cache:*` keys in Redis to purge manually.
 
 ### Phase 4 — Rate Limiting and Quotas `[COMPLETED & VERIFIED]`
 

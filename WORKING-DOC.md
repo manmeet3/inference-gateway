@@ -8,7 +8,7 @@ A running log of what's been built and how it was verified. Newest phase on top.
 
 **Status:** Complete and verified — 32/32 unit tests pass (14 new + 18 existing) and
 the behaviour was exercised live against the `docker compose` stack with real Ollama.
-Changes are not yet committed.
+Committed in `a9ada59`.
 
 ### Goal
 

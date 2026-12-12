@@ -4,76 +4,28 @@
 
 The LLM Inference Gateway is an enterprise-grade API gateway and proxy layer sitting between application clients and upstream LLM providers (local Ollama instances and cloud APIs like Anthropic Claude and OpenAI).
 
+```mermaid
+flowchart TD
+    Client([Client]) --> MW["FastAPI app & middleware<br/>trace_id context · Pydantic validation<br/>OTel FastAPI instrumentation"]
+    MW --> Auth["Auth & rate limiter · Phase 4<br/>Bearer API key · Redis sliding window"]
+    Auth --> Cache{"Cache subsystem · Phase 3<br/>1. exact · SHA-256<br/>2. semantic · MiniLM cosine"}
+    Cache -->|hit| Out
+    Cache -->|miss| Quota["Daily token quota check · Phase 4"]
+    Quota --> Router["Routing engine · Phase 2<br/>model ownership · complexity classifier · cost strategy"]
+    Router --> Chain["Fallback chain<br/>candidate filter · sequential try"]
+    Chain --> Providers["Upstream providers via httpx<br/>Ollama · Anthropic · OpenAI"]
+    Providers --> Out["JSON response"]
+    Out --> Obs["Observability<br/>structlog JSON to stdout · OTel spans"]
+
+    Out -.-> SSE["SSE stream /v1/chat/stream<br/>Phase 5 · planned"]
+    Obs -.-> Prom["Prometheus /metrics + Grafana<br/>Phase 6 · planned"]
+    Obs -.-> Celery["Celery worker → PostgreSQL<br/>request logs & cost attribution<br/>Phase 7 · planned"]
+
+    classDef planned fill:#f4f6f7,stroke:#99a3a4,stroke-dasharray: 5 5,color:#566573
+    class SSE,Prom,Celery planned
 ```
-                        +----------------------------+
-                        |       Client Request       |
-                        +--------------+-------------+
-                                       |
-                                       v
-                        +----------------------------+
-                        |  FastAPI App & Middleware  |
-                        |  - Trace ID Context Injection
-                        |  - Pydantic Validation     |
-                        +--------------+-------------+
-                                       |
-                                       v
-                    +------------------------------------+
-                    |  Auth & Rate Limiter (Phase 4)     |
-                    |  - Redis Sliding Window / Quotas   |
-                    +------------------+-----------------+
-                                       |
-                                       v
-                    +------------------------------------+
-                    |  Cache Subsystem (Phase 3)         |
-                    |  1. Exact Cache (SHA-256 Hash)     |
-                    |  2. Semantic Cache (MiniLM Cosine) |
-                    +------------------+-----------------+
-                           | (Miss)           | (Hit: return cached)
-                           v                  +---------------------+
-                    +--------------------+                          |
-                    |   Routing Engine   |                          |
-                    |  - Model Ownership |                          |
-                    |  - Complexity Clf. |                          |
-                    |  - Cost Strategy   |                          |
-                    +----------+---------+                          |
-                               |                                    |
-                               v                                    |
-                    +--------------------+                          |
-                    |   Fallback Chain   |                          |
-                    |  - Candidate Filter|                          |
-                    |  - Sequential Try  |                          |
-                    +----------+---------+                          |
-                               |                                    |
-                               v                                    |
-         +------------------------------------------------+         |
-         |         Upstream Providers (httpx)             |         |
-         |  - Ollama (llama3.2 local)                     |         |
-         |  - Anthropic (claude-sonnet-5 cloud)           |         |
-         |  - OpenAI (gpt-4o cloud)                       |         |
-         +---------------------+--------------------------+         |
-                               |                                    |
-                               +-----------------+------------------+
-                                                 |
-                                                 v
-                                  +------------------------------+
-                                  | Response / SSE Stream (Ph 5) |
-                                  +--------------+---------------+
-                                                 |
-                                                 v
-                                  +------------------------------+
-                                  | Observability & Telemetry    |
-                                  | - structlog JSON to stdout   |
-                                  | - Prometheus Metrics (Ph 6)  |
-                                  | - OpenTelemetry Spans        |
-                                  +--------------+---------------+
-                                                 |
-                                                 v
-                                  +------------------------------+
-                                  | Async Celery + Redis (Ph 7)  |
-                                  | - DB Log Persistence (PG)    |
-                                  | - Cost Attribution Jobs      |
-                                  +------------------------------+
-```
+
+Solid boxes are implemented; dashed boxes are planned for later phases.
 
 ---
 
@@ -87,7 +39,7 @@ The LLM Inference Gateway is an enterprise-grade API gateway and proxy layer sit
 * **Context Middleware**: Binds `trace_id` (from `X-Trace-ID` header or generated UUID4) and `path` to `structlog.contextvars` for automatic injection into all downstream log lines.
 * **Endpoints**:
   * `POST /v1/chat`: Main inference endpoint supporting optional `model` override, classification, routing, and fallback.
-  * `POST /v1/chat/stream`: (Phase 5) SSE streaming endpoint.
+  * `POST /v1/chat/stream`: SSE streaming endpoint (Phase 5, not yet implemented; providers' `stream()` currently raises `NotImplementedError`).
   * `GET /health`: Liveness probe (returns `{"status": "ok"}`).
   * `GET /ready`: Readiness probe (verifies active Redis connectivity; returns 503 if unreachable).
   * `GET /admin/usage`: The authenticated caller's own request-window and daily token usage (requires `API_KEYS`; 403 otherwise).
@@ -127,17 +79,18 @@ The LLM Inference Gateway is an enterprise-grade API gateway and proxy layer sit
   * Filters candidates down to currently registered/available providers.
   * Executes the fallback chain.
 
-### 2.4 Caching Subsystem (`app/cache/` — Phase 3 Specification)
+### 2.4 Caching Subsystem (`app/cache/` — Phase 3)
 * **Two-Layer Architecture**:
   1. **Exact Cache (`exact.py`)**:
      * Key: SHA-256 hash of normalized `(model, messages)`.
      * Storage: Redis string with TTL.
-     * Lookup latency: ~1-3ms.
+     * Lookup latency: ~0.1ms measured live on a local Redis.
   2. **Semantic Cache (`semantic.py`)**:
      * Embedding Model: Local `sentence-transformers` (`all-MiniLM-L6-v2`) generating 384-dimensional dense vectors.
      * Similarity Metric: Cosine similarity >= `0.92` (configurable).
-     * Storage: Redis with vector index or fast indexed cosine search over active cache embeddings.
-     * Lookup latency: ~10-25ms (zero external network cost).
+     * Storage: one Redis string per entry (`cache:semantic:entry:<sha256(model:prompt)>`, holding prompt, embedding and response) plus an index set (`cache:semantic:keys`). A lookup `MGET`s every indexed entry and computes cosine similarity in Python — a linear scan, pruning expired keys from the index as it goes.
+     * Lookup latency: ~7–9ms measured live with a small cache (zero external network cost); grows with cache size.
+     * Known issue: lookups ignore the requested `model`, so an answer from one model can be served for a request naming another.
 * **Cache Manager (`manager.py`)**:
   * Orchestrates `exact -> semantic -> upstream inference`.
   * Writes successful non-cached responses to both exact and semantic stores.
@@ -166,9 +119,21 @@ The LLM Inference Gateway is an enterprise-grade API gateway and proxy layer sit
   * OpenTelemetry `TracerProvider` configured with service name and optional OTLP gRPC exporter.
   * Automatic FastAPI request instrumentation.
 
+### 2.7 Graceful Degradation
+
+| Failure | Behaviour |
+|---|---|
+| Redis down (after startup) | Cache, rate limiter and token quota log a warning and are skipped; requests still succeed. `/ready` returns 503. |
+| Embedder fails to load | Semantic layer disabled at startup (`semantic_embedder_init_failed`); exact cache still works. |
+| Provider timeout / error | `FallbackChain` moves to the next candidate; logged with `fallback: true` and `fallback_reason`. |
+| Cloud API key unset | That provider is never registered and is filtered out of every chain. |
+| Every candidate fails | HTTP 503 `{"detail": {"error": "all_providers_unavailable", "message": ..., "providers_attempted": [...]}}`. |
+
+Redis must be reachable at startup: the lifespan hook pings it and the app will not boot without it.
+
 ---
 
-## 3. Operational Runbook & Verification (Phases 1 & 2)
+## 3. Operational Runbook & Verification
 
 ### 3.1 Local Stack Startup
 
@@ -181,11 +146,20 @@ export OPENAI_API_KEY=sk-...
 docker compose up --build
 ```
 
-Startup sequence:
+Startup sequence, enforced by healthchecks and `depends_on`:
+
+```mermaid
+flowchart LR
+    PG[("postgres<br/>pg_isready")] -->|healthy| App
+    RD[("redis<br/>redis-cli ping")] -->|healthy| App
+    OL["ollama<br/>ollama list"] -->|healthy| Init["ollama_init<br/>pull llama3.2"]
+    Init -->|exited 0| App["app<br/>uvicorn :8000"]
+```
+
 1. `postgres` & `redis` start and pass healthchecks.
 2. `ollama` starts and passes CLI-based healthcheck (`ollama list`).
 3. `ollama_init` pulls `llama3.2` once into persistent volume `ollama_data`.
-4. `app` starts, emitting `db_pool_ready` -> `redis_ready` -> `providers_ready`.
+4. `app` starts, emitting `starting` -> `db_pool_ready` -> `redis_ready` -> `cache_ready` -> `rate_limit_ready` (plus an `auth_disabled` warning when `API_KEYS` is unset).
 
 ---
 
@@ -196,7 +170,7 @@ Startup sequence:
 cd gateway
 pytest
 ```
-*Exercises 12 unit tests validating classifier heuristics, cost strategy selection, fallback chain fallthrough on `ProviderError`, and router candidate filtering without network calls.*
+*Runs 32 unit tests with no network calls: 12 routing (classifier heuristics, cost strategy, fallback fall-through on `ProviderError`, router candidate filtering), 6 caching (exact/semantic hit and miss, exact priority, Redis exception shielding), and 14 auth/rate-limit (sliding window, daily quota, 401/429 responses, fail-open, `/admin/usage`).*
 
 #### 2. Health & Readiness
 ```bash
@@ -260,5 +234,5 @@ curl -s -X POST http://localhost:8000/v1/chat \
 ```
 *Expected:*
 - *With cloud keys: Falls back to next candidate in chain (`fallback: true`, `fallback_reason: "provider_unavailable"`).*
-- *Without cloud keys: Returns HTTP 503 `{"error": "all_providers_unavailable"}`.*
+- *Without cloud keys: Returns HTTP 503 with `detail.error = "all_providers_unavailable"`.*
 - *Restart Ollama:* `docker compose start ollama`

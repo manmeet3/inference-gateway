@@ -28,6 +28,27 @@ gateway/
 
 ---
 
+## Module Dependencies
+
+```mermaid
+flowchart TD
+    main["main.py<br/>lifespan wiring"] --> routes["api/routes<br/>chat · health · admin"]
+    main --> cache["cache<br/>ExactCache · SemanticCache · CacheManager"]
+    main --> routing["routing<br/>Router · CostStrategy · FallbackChain · ComplexityClassifier"]
+    main --> providers["providers<br/>Ollama · Anthropic · OpenAI"]
+    main --> obs["observability<br/>structlog · OpenTelemetry"]
+    main --> db["db<br/>async SQLAlchemy pool"]
+    routes --> mw["api/middleware<br/>auth · rate_limit"]
+    routes --> cache
+    routes --> routing
+    routing --> providers
+    main -.-> config["config.py<br/>pydantic-settings"]
+```
+
+`main.py` builds every component once in the FastAPI lifespan and stores it on `app.state`; route handlers read from there, which keeps each subsystem unit-testable with fakes.
+
+---
+
 ## Configuration Reference
 
 All settings are managed via Pydantic Settings (`app/config.py`) and sourced strictly from environment variables or `.env`:
@@ -56,6 +77,7 @@ All settings are managed via Pydantic Settings (`app/config.py`) and sourced str
 | `RATE_LIMIT_REQUESTS_PER_MINUTE` | int | `60` | Sliding-window request limit per user |
 | `DAILY_TOKEN_QUOTA` | int | `100000` | Tokens per user per UTC day (`tokens_in + tokens_out`) |
 | `LOG_LEVEL` | string | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `OTLP_ENDPOINT` | string | `None` | OTLP gRPC collector endpoint for trace export; spans are not exported when unset |
 | `SERVICE_NAME` | string | `inference-gateway` | Service identifier for OpenTelemetry tracing |
 
 ---
